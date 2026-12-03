@@ -1,11 +1,12 @@
 import glob
+import re
 import os
 import shutil
 import logging
 import asyncio
 from datetime import datetime
 from threading import Lock
-from typing import List, Set, Tuple
+from typing import List, Optional, Set, Tuple
 from ..config import STORAGE_DIR
 
 logger = logging.getLogger("VaultSync")
@@ -43,7 +44,7 @@ class VersionManager:
         version_directory = self.get_version_dir(user_id)
         timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         safe_name = path.replace("/", "_").replace("\\", "_").replace(" ", "_")
-        version_filename = f"{safe_name}.~{timestamp}~{device_name}~"
+        version_filename = f"{safe_name}.~{timestamp}~{self._safe_device_name(device_name)}~"
         destination_path = os.path.join(version_directory, version_filename)
         
         try:
@@ -52,6 +53,18 @@ class VersionManager:
             logger.info(f"📦 VERSIONED: {path} -> {version_filename}")
         except Exception as e:
             logger.error(f"❌ Version creation error for {path}: {e}")
+
+    @staticmethod
+    def _safe_device_name(device_name: Optional[str]) -> str:
+        """The device name as it may appear in a version filename.
+
+        It is free text from the client and went into the filename as-is. A
+        "/" (e.g. "Deck / OLED") made the copy fail, so that upload got no
+        version, and a "~" shifted the fields list_versions splits on. Anything
+        but letters, digits, space, ".", "_" and "-" becomes "_".
+        """
+        name = re.sub(r"[^\w .-]", "_", device_name or "").strip()[:64]
+        return name or "unknown"
 
     def _rotate(self, user_id: int, path: str):
         """
@@ -99,12 +112,41 @@ class VersionManager:
                 continue
         return results
 
+    @staticmethod
+    def _resolve_version_path(version_directory: str, path: str, version_id: str) -> str:
+        """
+        Maps a client-supplied version_id to a file inside version_directory.
+
+        version_id comes straight from the request body. Joined unchecked, an
+        absolute value (os.path.join discards the directory) or one with ".."
+        let any signed-in user copy an arbitrary server file, such as
+        /proc/self/environ with VAULTSYNC_SECRET, into their own storage and
+        download it. Only a bare name belonging to `path` is accepted; anything
+        else is reported as not found.
+        """
+        safe_name = path.replace("/", "_").replace("\\", "_").replace(" ", "_")
+        if (
+            not version_id
+            or version_id != os.path.basename(version_id)
+            or "/" in version_id
+            or "\\" in version_id
+            or "\0" in version_id
+            or not version_id.startswith(f"{safe_name}.~")
+        ):
+            raise FileNotFoundError(f"Version {version_id!r} not found")
+
+        root = os.path.realpath(version_directory)
+        source_path = os.path.realpath(os.path.join(root, version_id))
+        if os.path.dirname(source_path) != root:
+            raise FileNotFoundError(f"Version {version_id!r} not found")
+        return source_path
+
     def restore_version(self, user_id: int, path: str, version_id: str):
         """
         Restores a specific version back to the original file path.
         """
         version_directory = self.get_version_dir(user_id)
-        source_path = os.path.join(version_directory, version_id)
+        source_path = self._resolve_version_path(version_directory, path, version_id)
         destination_path = os.path.normpath(os.path.join(self.storage_root, str(user_id), path.lstrip("/\\")))
 
         if not os.path.exists(source_path):

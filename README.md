@@ -7,7 +7,7 @@ RAM-safe, bit-perfect backend for the VaultSync synchronization platform.
 - **Zero-Copy Patching:** Uses `f.seek()` for direct binary block updates, keeping memory usage near-constant.
 - **PostgreSQL Meta-Sync:** Reliable file tracking and block manifest management.
 - **Streaming Restoration:** Native `FileResponse` support for high-speed save downloads.
-- **Cloudflare Compatible:** Standardized on Port 8080 for seamless proxying.
+- **Cloudflare Compatible:** Plain HTTP on one port, ready to sit behind a reverse proxy or Cloudflare Tunnel.
 
 ## Setup
 VaultSync is designed to run in Docker for maximum reliability.
@@ -17,6 +17,11 @@ cp .env.example .env   # fill in VAULTSYNC_SECRET, DB_PASS, POSTGRES_PASSWORD
 mkdir -p assets && cp -n app/assets/master_title_db.json assets/   # host copy the weekly job updates
 docker compose up --build -d
 ```
+
+The server listens on port 8000 inside the container, and `docker-compose.yaml`
+publishes it on host port **5436** (`http://<host>:5436`). That is the address
+to enter in the app, or to point a reverse proxy at. Change the `5436:8000`
+mapping to use another host port.
 
 `assets/master_title_db.json` is bind-mounted over the copy in the image so the
 weekly Ofelia job (`app/update_master_db.py`) can refresh it. It must exist
@@ -30,6 +35,19 @@ VaultSync is a Zero-Knowledge system. The server stores hardware-encrypted fragm
 **Exception:** if the optional RomM integration is enabled, the server temporarily
 decrypts saves in order to push them to RomM. The app shows a disclosure dialog
 before letting users enable it.
+
+### RomM URLs set by clients
+Clients can send their own RomM URL (`x-romm-url`), and the server then calls it
+on its own. The server refuses URLs that are not http/https, carry credentials,
+or resolve to its own host (loopback), link-local addresses (cloud metadata),
+or unspecified, multicast or reserved ranges, and it checks every request
+again, redirects included. LAN and public addresses are accepted, since RomM
+usually runs on the same network.
+
+Set `ROMM_ALLOWED_HOSTS` (comma-separated) to accept only the listed hosts,
+whatever they resolve to. That is also how to allow a RomM on `localhost`, and
+the only protection against DNS rebinding. The host of `ROMM_URL` is always
+allowed.
 
 ### Rate limiting behind a reverse proxy
 Login, register, and recovery endpoints are rate-limited with `slowapi`, keyed on

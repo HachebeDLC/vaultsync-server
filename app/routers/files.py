@@ -4,6 +4,8 @@ import asyncio
 import re
 import aiofiles
 import hashlib
+import shutil
+import tempfile
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, BackgroundTasks, Header
 from fastapi.responses import FileResponse, StreamingResponse
@@ -12,7 +14,7 @@ from ..config import STORAGE_DIR, get_block_size, get_encrypted_block_size, get_
 from ..services.event_notifier import event_notifier
 from ..database import get_db
 from ..models import FileRequest, RestoreRequest, BlockCheckRequest, BlockDownloadRequest, FinalizeRequest, RomMSyncRequest, RomMPullRequest
-from ..dependencies import get_current_user
+from ..dependencies import get_current_user, invalidate_cached_user
 
 
 from ..services.reassembly_service import reassembly_service
@@ -23,6 +25,7 @@ from ..services.romm_client import (
     RommUpstreamError,
     RommUnavailable,
 )
+from ..services.romm_url_guard import check_url, RommUrlRejected
 from ..services.title_db_service import title_db
 from ..services.auto_sync_romm import latest_romm_save_ms
 from ..utils import is_safe_path, calculate_file_hash_and_blocks
@@ -108,10 +111,10 @@ def get_file_manifest(path: str, current_user = Depends(get_current_user)):
     if not is_safe_path(current_user['id'], path):
         raise HTTPException(status_code=403)
     with get_db() as conn:
-        metadata = crud.get_file_metadata(conn, current_user['id'], path)
+        metadata = crud.get_file_metadata_with_blocks(conn, current_user['id'], path)
         if not metadata:
             raise HTTPException(status_code=404)
-        return {"path": path, "blocks": metadata.get('blocks', [])}
+        return {"path": path, "blocks": metadata.get('blocks') or []}
 
 @router.post("/blocks/check")
 async def check_blocks(body: BlockCheckRequest, current_user = Depends(get_current_user)):
@@ -122,13 +125,13 @@ async def check_blocks(body: BlockCheckRequest, current_user = Depends(get_curre
 
     def _get_metadata():
         with get_db() as conn:
-            return crud.get_file_metadata(conn, user_id, body.path)
+            return crud.get_file_metadata_with_blocks(conn, user_id, body.path)
 
     metadata = await asyncio.to_thread(_get_metadata)
     if not metadata:
         return {"missing": list(range(len(body.blocks)))}
 
-    server_blocks = metadata.get('blocks', [])
+    server_blocks = metadata.get('blocks') or []
     missing = [i for i, h in enumerate(body.blocks) if i >= len(server_blocks) or server_blocks[i] != h]
     return {"missing": missing}
 
@@ -328,10 +331,6 @@ async def finalize_upload(request: Request, body: FinalizeRequest, background_ta
                 )
             # -------------------------------------------------------------------------
 
-            # Always recalculate block hashes from the file on disk; reusing the previous
-            # manifest would corrupt delta-sync if uploaded over a metadata cache miss.
-            _, block_hashes = await calculate_file_hash_and_blocks(safe_path)
-
             size = body.size or os.path.getsize(safe_path)
 
             # --- CRITICAL FIX: TRUNCATE PHYSICAL FILE ---
@@ -347,6 +346,13 @@ async def finalize_upload(request: Request, body: FinalizeRequest, background_ta
                 with open(safe_path, "a") as f:
                     f.truncate(expected_enc_size)
             # --------------------------------------------
+
+            # Always recalculate block hashes from the file on disk; reusing the previous
+            # manifest would corrupt delta-sync if uploaded over a metadata cache miss.
+            # Only after the truncate above: hashed before it, a file that shrank
+            # kept its stale tail in the manifest (a wrong last block, extra
+            # blocks, and the old file's block size once it dropped below 10 MB).
+            _, block_hashes = await calculate_file_hash_and_blocks(safe_path, size)
 
             def _upsert():
                 with get_db() as conn:
@@ -389,12 +395,26 @@ async def finalize_upload(request: Request, body: FinalizeRequest, background_ta
     if romm_url_header and romm_api_key_header:
         # Update user's RomM credentials in DB
         def _update_creds():
+            # The server calls this URL on its own from now on, so refuse one
+            # pointing at itself, cloud metadata or another blocked address
+            # (see services/romm_url_guard.py). The upload itself still succeeds.
+            try:
+                check_url(romm_url_header)
+            except RommUrlRejected as e:
+                logger.warning(f"RomM credentials for user {user_id} not saved: {e}")
+                return False
             with get_db() as conn:
                 from psycopg2.extras import RealDictCursor
                 cursor = conn.cursor(cursor_factory=RealDictCursor)
                 cursor.execute("SELECT romm_url, romm_api_key FROM users WHERE id = %s", (user_id,))
                 row = cursor.fetchone()
-                if not row or row.get('romm_api_key') != romm_api_key_header:
+                # Compare the URL too: with the key alone, pointing the app at a
+                # new RomM that shares the old key was never saved.
+                if (
+                    not row
+                    or row.get('romm_api_key') != romm_api_key_header
+                    or row.get('romm_url') != romm_url_header
+                ):
                     crud.update_user_romm_creds(conn, user_id, romm_url_header, romm_api_key_header)
                     conn.commit()
                     return True
@@ -403,6 +423,12 @@ async def finalize_upload(request: Request, body: FinalizeRequest, background_ta
         creds_changed = await asyncio.to_thread(_update_creds)
         if creds_changed:
             logger.info(f"RomM credentials updated for user {user_id}. Queueing full library sync.")
+            # get_current_user caches the user row for five minutes, and
+            # romm_sync / romm_pull read the RomM credentials from it, so for
+            # that long they kept using the old RomM, starting with the sync
+            # this same request triggers below.
+            await invalidate_cached_user(user_id)
+            current_user = {**current_user, 'romm_url': romm_url_header, 'romm_api_key': romm_api_key_header}
             
             async def _pull_library():
                 try:
@@ -485,10 +511,17 @@ async def romm_sync(body: RomMSyncRequest, background_tasks: BackgroundTasks, cu
     # Run reassembly in background to avoid blocking
     temp_reassembly_dir = os.path.join(STORAGE_DIR, "temp_reassembly", str(user_id))
     os.makedirs(temp_reassembly_dir, exist_ok=True)
-    
+
+    # Each task decrypts into its own directory. Reassembly runs outside
+    # romm_push_lock, and many saves share a basename (switch/<id>/system.sav,
+    # ps2/<card>/<game>/data0.bin): with one shared output path, a second sync
+    # overwrote the first one's plaintext before it was pushed, so one game's
+    # save went up under another game's RomM entry, and whichever task finished
+    # first deleted the file the other was still using. The basename is kept
+    # because RomM stores the upload under it.
+    task_dir = tempfile.mkdtemp(dir=temp_reassembly_dir)
     out_name = os.path.basename(body.path)
-    output_path = os.path.join(temp_reassembly_dir, out_name)
-    zip_path = output_path + ".zip"
+    output_path = os.path.join(task_dir, out_name)
 
     async def _do_sync():
         try:
@@ -660,7 +693,7 @@ async def romm_sync(body: RomMSyncRequest, background_tasks: BackgroundTasks, cu
         except Exception as e:
             logger.error(f"RomM Sync failed for {body.path}: {str(e)}")
         finally:
-            if os.path.exists(output_path): os.remove(output_path)
+            shutil.rmtree(task_dir, ignore_errors=True)
 
     background_tasks.add_task(_do_sync)
     return {"message": "RomM sync task queued"}

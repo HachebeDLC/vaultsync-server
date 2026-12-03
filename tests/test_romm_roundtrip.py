@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 
 from fastapi import FastAPI, Query, Response
 import httpx
+import pytest
 
 from app import database as _db  # noqa: E402
 _db.get_pool = lambda: MagicMock()
@@ -118,6 +119,15 @@ def _reset_module_romm_client():
     romm_client_module.romm_client = rc
     # The router imported `romm_client` by name into its namespace; refresh it.
     files_router.romm_client = rc
+
+
+@pytest.fixture(autouse=True)
+def _mock_romm_is_the_configured_romm(monkeypatch):
+    """The module-level romm_client stands for the server's own ROMM_URL,
+    whose host the RomM URL guard trusts. Say so, since "romm.mock" has no DNS
+    entry for the guard to resolve."""
+    from app.services import romm_url_guard
+    monkeypatch.setattr(romm_url_guard, "ROMM_URL", "http://romm.mock")
 
 
 # ---------------------------------------------------------------------------
