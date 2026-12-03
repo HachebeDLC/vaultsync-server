@@ -25,6 +25,7 @@ from ..services.romm_client import (
     RommUpstreamError,
     RommUnavailable,
 )
+from ..services.romm_url_guard import check_url, RommUrlRejected
 from ..services.title_db_service import title_db
 from ..services.auto_sync_romm import latest_romm_save_ms
 from ..utils import is_safe_path, calculate_file_hash_and_blocks
@@ -394,6 +395,14 @@ async def finalize_upload(request: Request, body: FinalizeRequest, background_ta
     if romm_url_header and romm_api_key_header:
         # Update user's RomM credentials in DB
         def _update_creds():
+            # The server calls this URL on its own from now on, so refuse one
+            # pointing at itself, cloud metadata or another blocked address
+            # (see services/romm_url_guard.py). The upload itself still succeeds.
+            try:
+                check_url(romm_url_header)
+            except RommUrlRejected as e:
+                logger.warning(f"RomM credentials for user {user_id} not saved: {e}")
+                return False
             with get_db() as conn:
                 from psycopg2.extras import RealDictCursor
                 cursor = conn.cursor(cursor_factory=RealDictCursor)

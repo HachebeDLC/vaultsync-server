@@ -2,6 +2,8 @@ import os
 import socket
 import tempfile
 import httpx
+
+from .romm_url_guard import guard_request
 import logging
 from typing import Optional, Dict, List, Tuple
 from ..config import (
@@ -56,7 +58,9 @@ class RomMClient:
     async def _get_client(self) -> httpx.AsyncClient:
         """Returns the shared AsyncClient, creating it if needed."""
         if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient()
+            # Every request, redirects included, goes through the URL guard:
+            # the base URL can come from a client header (x-romm-url).
+            self._client = httpx.AsyncClient(event_hooks={"request": [guard_request]})
         return self._client
 
     async def close(self):

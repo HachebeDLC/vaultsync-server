@@ -31,6 +31,19 @@ VaultSync is a Zero-Knowledge system. The server stores hardware-encrypted fragm
 decrypts saves in order to push them to RomM. The app shows a disclosure dialog
 before letting users enable it.
 
+### RomM URLs set by clients
+Clients can send their own RomM URL (`x-romm-url`), and the server then calls it
+on its own. The server refuses URLs that are not http/https, carry credentials,
+or resolve to its own host (loopback), link-local addresses (cloud metadata),
+or unspecified, multicast or reserved ranges, and it checks every request
+again, redirects included. LAN and public addresses are accepted, since RomM
+usually runs on the same network.
+
+Set `ROMM_ALLOWED_HOSTS` (comma-separated) to accept only the listed hosts,
+whatever they resolve to. That is also how to allow a RomM on `localhost`, and
+the only protection against DNS rebinding. The host of `ROMM_URL` is always
+allowed.
+
 ### Rate limiting behind a reverse proxy
 Login, register, and recovery endpoints are rate-limited with `slowapi`, keyed on
 the client IP (`get_remote_address`). If you run VaultSync behind a reverse proxy
