@@ -22,20 +22,121 @@ def create_user(conn, email: str, password_hash: str, username: str, salt: str):
     )
     return cursor.fetchone()[0]
 
-def update_user_recovery(conn, user_id: int, recovery_payload: str, recovery_salt: str):
+def set_legacy_client_seen(conn, user_id: int, when_ms: int):
+    """A client without block-format-2 support synced at `when_ms`."""
     cursor = conn.cursor()
     cursor.execute(
-        "UPDATE users SET recovery_payload = %s, recovery_salt = %s WHERE id = %s", 
-        (recovery_payload, recovery_salt, user_id)
+        "UPDATE users SET legacy_client_seen_at = GREATEST(COALESCE(legacy_client_seen_at, 0), %s) WHERE id = %s",
+        (when_ms, user_id),
     )
 
-def get_recovery_info(conn, email: str):
+def get_user_by_id(conn, user_id: int):
+    cursor = conn.cursor(cursor_factory=RealDictCursor)
+    cursor.execute("SELECT * FROM users WHERE id = %s", (user_id,))
+    return cursor.fetchone()
+
+# --- Master key wrapping (see services/account_keys.py) ---
+
+def set_wrapped_key(conn, user_id: int, wrapped_key: str):
+    cursor = conn.cursor()
+    cursor.execute("UPDATE users SET wrapped_key = %s WHERE id = %s", (wrapped_key, user_id))
+
+def set_recovery_wrapped_key(conn, user_id: int, wrapped_key):
+    cursor = conn.cursor()
+    cursor.execute("UPDATE users SET recovery_wrapped_key = %s WHERE id = %s", (wrapped_key, user_id))
+
+def reset_password(conn, user_id: int, password_hash: str, when_s: int):
+    """New password; the key wrapped with the old one can no longer be opened."""
+    cursor = conn.cursor()
+    cursor.execute(
+        "UPDATE users SET password_hash = %s, wrapped_key = NULL, key_reset_at = %s WHERE id = %s",
+        (password_hash, when_s, user_id),
+    )
+
+def clear_key_reset(conn, user_id: int):
+    """After the vault was emptied: the new password's derived key is the key."""
+    cursor = conn.cursor()
+    cursor.execute(
+        "UPDATE users SET wrapped_key = NULL, recovery_wrapped_key = NULL, key_reset_at = NULL WHERE id = %s",
+        (user_id,),
+    )
+
+def delete_all_user_files(conn, user_id: int):
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM files WHERE user_id = %s", (user_id,))
+    with _cache_lock:
+        prefix = f"{user_id}:"
+        for k in [k for k in list(file_metadata_cache.keys()) if str(k).startswith(prefix)]:
+            file_metadata_cache.pop(k, None)
+
+# --- Password reset codes ---
+
+def create_password_reset(conn, user_id: int, code_hash: str, expires_at: int):
+    cursor = conn.cursor()
+    # One live code per user: asking again replaces the previous one.
+    cursor.execute("DELETE FROM password_resets WHERE user_id = %s", (user_id,))
+    cursor.execute(
+        "INSERT INTO password_resets (user_id, code_hash, expires_at, created_at) VALUES (%s, %s, %s, %s)",
+        (user_id, code_hash, expires_at, int(time.time())),
+    )
+
+def get_password_reset(conn, user_id: int):
     cursor = conn.cursor(cursor_factory=RealDictCursor)
     cursor.execute(
-        "SELECT recovery_payload, recovery_salt FROM users WHERE email = %s", 
-        (email,)
+        "SELECT * FROM password_resets WHERE user_id = %s AND used = FALSE ORDER BY id DESC LIMIT 1",
+        (user_id,),
     )
     return cursor.fetchone()
+
+def count_password_reset_attempt(conn, reset_id: int):
+    cursor = conn.cursor()
+    cursor.execute("UPDATE password_resets SET attempts = attempts + 1 WHERE id = %s", (reset_id,))
+
+def use_password_reset(conn, reset_id: int):
+    cursor = conn.cursor()
+    cursor.execute("UPDATE password_resets SET used = TRUE WHERE id = %s", (reset_id,))
+
+# --- Key transfer between devices ---
+
+def create_key_transfer(conn, transfer_id: str, user_id: int, device_name: str,
+                        public_key: str, created_at: int, expires_at: int):
+    cursor = conn.cursor()
+    # One pending request per user, so the device that has the key never has
+    # to choose between several.
+    cursor.execute("DELETE FROM key_transfers WHERE user_id = %s", (user_id,))
+    cursor.execute(
+        "INSERT INTO key_transfers (id, user_id, device_name, requester_public_key, created_at, expires_at) "
+        "VALUES (%s, %s, %s, %s, %s, %s)",
+        (transfer_id, user_id, device_name, public_key, created_at, expires_at),
+    )
+
+def get_key_transfer(conn, user_id: int, transfer_id: str = None):
+    """The user's live transfer, or the one with this id."""
+    cursor = conn.cursor(cursor_factory=RealDictCursor)
+    if transfer_id is None:
+        cursor.execute(
+            "SELECT * FROM key_transfers WHERE user_id = %s AND expires_at > %s ORDER BY created_at DESC LIMIT 1",
+            (user_id, int(time.time())),
+        )
+    else:
+        cursor.execute(
+            "SELECT * FROM key_transfers WHERE user_id = %s AND id = %s AND expires_at > %s",
+            (user_id, transfer_id, int(time.time())),
+        )
+    return cursor.fetchone()
+
+def answer_key_transfer(conn, user_id: int, transfer_id: str, public_key: str, payload: str) -> bool:
+    cursor = conn.cursor()
+    cursor.execute(
+        "UPDATE key_transfers SET responder_public_key = %s, payload = %s "
+        "WHERE user_id = %s AND id = %s AND expires_at > %s AND payload IS NULL",
+        (public_key, payload, user_id, transfer_id, int(time.time())),
+    )
+    return cursor.rowcount == 1
+
+def delete_key_transfer(conn, user_id: int, transfer_id: str):
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM key_transfers WHERE user_id = %s AND id = %s", (user_id, transfer_id))
 
 def list_user_files(conn, user_id: int, prefix: str = None, limit: int = 200, after: str = None):
     cursor = conn.cursor(cursor_factory=RealDictCursor)

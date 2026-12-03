@@ -9,7 +9,9 @@ RomM reassembly), and every version snapshotted from it inherits the tail.
 
 The trailing bytes lie past the padded ciphertext, so trimming them only
 removes garbage. A blob is only touched when its structure checks out:
-NEOSYNC magic at offset 0 and at the start of the last block.
+NEOSYNC magic at offset 0 and at the start of the last block. Format-2
+(NEOSYN2) blobs have no padding, are always truncated exactly, and are left
+alone.
 
 Dry run by default; run from the repo root:
     python -m app.repair_stale_tails            # report only

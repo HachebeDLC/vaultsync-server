@@ -49,8 +49,52 @@ whatever they resolve to. That is also how to allow a RomM on `localhost`, and
 the only protection against DNS rebinding. The host of `ROMM_URL` is always
 allowed.
 
+### Block formats and the switch to authenticated encryption
+Clients encrypt every block before it leaves the device. Format 1 (`NEOSYNC`,
+AES-256-CBC) has no integrity check; format 2 (`NEOSYN2`, AES-256-GCM, with the
+block's position authenticated) detects any change to a block, a block moved
+to another position, and a wrong key. Both keep the convergent IV/nonce that
+delta sync relies on. See `app/services/block_crypto.py`.
+
+The server reads both, and tells clients which one to write
+(`GET /api/v1/crypto`). Clients that read format 2 send `x-vaultsync-crypto: 1,2`
+on every request; a request without it means an older client is still in use,
+and format 2 is only written once no such request has come in for
+`CRYPTO_V2_GRACE_DAYS` (default 14) for that user. For existing users that
+period starts when this version is deployed. Each file moves to format 2 at
+its next upload (a full upload, once); older versions stay readable. An old
+client that turns up afterwards switches the user back to format 1 for new
+uploads and fails, with an error, on files already in format 2 until it is
+updated. `CRYPTO_V2=off` keeps everyone on format 1.
+
+Every finalize also checks that the blob is complete and in one format, and
+refuses it (restoring the previous version) otherwise.
+
+### Forgotten passwords and the master key
+Saves are encrypted with a master key the server never sees. The server keeps
+only copies of it that the clients encrypted (wrapped) with a key derived from
+the password, and optionally with a recovery code the user wrote down.
+
+A forgotten password is reset with a code sent by e-mail
+(`POST /api/v1/auth/password/forgot`, then `/password/reset`). That gives the
+account back but not the key, so after signing in with the new password the
+app gets the key:
+- from another device that is still signed in: the new device shows a code,
+  the user types it on the other one, and the key is sent encrypted to the new
+  device (the server only relays it and never sees the code);
+- or from the recovery code, if one was set up;
+- or, if neither is possible, by emptying the account and starting over.
+
+A reset does not sign other devices out, because they are needed for the
+transfer. Older apps derive the key from the password, which is wrong after a
+reset, so the server refuses their login on accounts that were reset (HTTP
+426, "update the app"). Accounts that never reset keep working with them.
+
+E-mail needs SMTP settings (see `.env.example`); without them the forgot
+endpoint answers 503 and only the other ways remain.
+
 ### Rate limiting behind a reverse proxy
-Login, register, and recovery endpoints are rate-limited with `slowapi`, keyed on
+Login, register, and password reset endpoints are rate-limited with `slowapi`, keyed on
 the client IP (`get_remote_address`). If you run VaultSync behind a reverse proxy
 or Cloudflare, the server sees the proxy's IP for every request, so **all clients
 share one rate-limit bucket**. Configure your proxy to forward the real client IP

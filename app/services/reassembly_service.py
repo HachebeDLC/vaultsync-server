@@ -1,57 +1,43 @@
-import os
 import logging
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from cryptography.hazmat.backends import default_backend
-from ..config import get_block_size, get_encrypted_block_size, OVERHEAD
+
+from ..config import get_encrypted_block_size
+from .block_crypto import decrypt_block, format_of
 
 logger = logging.getLogger("VaultSync")
 
-class ReassemblyService:
-    MAGIC = b"NEOSYNC"
 
-    def decrypt_block(self, encrypted_data: bytes, key: bytes) -> bytes:
-        """
-        Decrypts a single NeoSync block.
-        Format: Magic (7) + IV (16) + Encrypted Data
-        """
-        if len(encrypted_data) < OVERHEAD:
-            raise ValueError("Block too small")
-        
-        magic = encrypted_data[:7]
-        if magic != self.MAGIC:
-            raise ValueError("Invalid magic header")
-            
-        iv = encrypted_data[7:23]
-        ciphertext = encrypted_data[23:]
-        
-        cipher = Cipher(algorithms.AES(key), modes.CBC(iv), backend=default_backend())
-        decryptor = cipher.decryptor()
-        
-        plaintext = decryptor.update(ciphertext) + decryptor.finalize()
-        
-        return plaintext
+class ReassemblyService:
+    def decrypt_block(self, encrypted_data: bytes, key: bytes, index: int = 0) -> bytes:
+        """Decrypts one block of either format (see block_crypto)."""
+        return decrypt_block(encrypted_data, key, index)
 
     def reassemble_file(self, encrypted_file_path: str, output_path: str, key: bytes, original_size: int):
         """
         Reads an encrypted file, decrypts it block by block, and writes to output_path.
+        The block size follows the blob's format, read from its first block.
         """
-        enc_block_size = get_encrypted_block_size(original_size)
-        
         with open(encrypted_file_path, "rb") as fin, open(output_path, "wb") as fout:
+            fmt = format_of(fin.read(7))
+            if not fmt:
+                raise ValueError("Blob has no VaultSync header")
+            fin.seek(0)
+            enc_block_size = get_encrypted_block_size(original_size, fmt)
             bytes_processed = 0
+            index = 0
             while True:
                 block = fin.read(enc_block_size)
                 if not block:
                     break
-                
-                decrypted = self.decrypt_block(block, key)
-                
-                # Trim padding for the last block if necessary
+
+                decrypted = decrypt_block(block, key, index, fmt)
+                index += 1
+
                 write_len = min(len(decrypted), original_size - bytes_processed)
                 if write_len > 0:
                     fout.write(decrypted[:write_len])
                     bytes_processed += write_len
-                    
+
         return output_path
+
 
 reassembly_service = ReassemblyService()

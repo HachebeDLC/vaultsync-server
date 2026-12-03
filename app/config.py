@@ -33,13 +33,21 @@ OVERHEAD = 7 + 16 + 16            # Magic (7) + IV (16) + Padding (16)
 def get_block_size(file_size: int) -> int:
     return LARGE_BLOCK_SIZE if file_size >= BLOCK_THRESHOLD else SMALL_BLOCK_SIZE
 
-def get_encrypted_block_size(file_size: int) -> int:
-    return get_block_size(file_size) + OVERHEAD
+# Format 2 (NEOSYN2, AES-GCM): magic (7) + nonce (12) + tag (16), no padding.
+# See app/services/block_crypto.py.
+OVERHEAD_V2 = 7 + 12 + 16
+
+def get_encrypted_block_size(file_size: int, fmt: int = 1) -> int:
+    """Size of one full encrypted block. `fmt` is the block format (1 or 2)."""
+    return get_block_size(file_size) + (OVERHEAD_V2 if fmt == 2 else OVERHEAD)
 
 MAGIC_IV = 7 + 16                 # Magic (7) + IV (16), before each block's ciphertext
 
-def get_encrypted_file_size(file_size: int) -> int:
-    """Exact on-disk size of a NEOSYNC-encrypted file of `file_size` plaintext bytes.
+def get_encrypted_file_size(file_size: int, fmt: int = 1) -> int:
+    """Exact on-disk size of an encrypted file of `file_size` plaintext bytes.
+
+    Format 2 adds exactly OVERHEAD_V2 to every block, the last one included.
+    For format 1 (NEOSYNC):
 
     Each block is magic + IV + AES-CBC ciphertext. PKCS7 pads 1-16 bytes (a
     full 16 only when the block length is a multiple of 16), so only full
@@ -51,6 +59,8 @@ def get_encrypted_file_size(file_size: int) -> int:
         return 0
     bs = get_block_size(file_size)
     full, rem = divmod(file_size, bs)
+    if fmt == 2:
+        return full * (bs + OVERHEAD_V2) + (rem + OVERHEAD_V2 if rem else 0)
     size = full * (bs + OVERHEAD)
     if rem:
         size += rem + MAGIC_IV + (16 - rem % 16)

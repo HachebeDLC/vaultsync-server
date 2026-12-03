@@ -20,6 +20,9 @@ class RestoreRequest(BaseModel):
 class BlockCheckRequest(BaseModel):
     path: str
     blocks: List[str]
+    # Block format the hashes were computed in (1 = NEOSYNC/CBC, 2 = NEOSYN2/GCM).
+    # Clients from before format 2 don't send it.
+    format: int = 1
 
 class BlockDownloadRequest(BaseModel):
     path: str
@@ -32,12 +35,26 @@ class FinalizeRequest(BaseModel):
     updated_at: int
     device_name: str = "Unknown"
 
-class RecoverySetupRequest(BaseModel):
-    recovery_payload: str
-    recovery_salt: str
+class ForgotPasswordRequest(BaseModel):
+    email: EmailStr
 
-class RecoveryPayloadRequest(BaseModel):
-    email: str
+class ResetPasswordRequest(BaseModel):
+    email: EmailStr
+    code: str
+    new_password: str
+
+class WrappedKeyRequest(BaseModel):
+    # Each field left out is left as it is; recovery_wrapped_key "" removes it.
+    wrapped_key: Optional[str] = None
+    recovery_wrapped_key: Optional[str] = None
+
+class KeyTransferRequest(BaseModel):
+    public_key: str
+    device_name: Optional[str] = None
+
+class KeyTransferAnswer(BaseModel):
+    public_key: str
+    payload: str
 
 class TokenRefreshRequest(BaseModel):
     refresh_token: str
