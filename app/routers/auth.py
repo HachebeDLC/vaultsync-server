@@ -12,6 +12,7 @@ from ..models import UserLogin, UserRegister, TokenRefreshRequest
 from ..dependencies import get_current_user
 from ..limiter import limiter
 from .. import crud
+from ..services import account_keys as ak
 import os
 import time
 import secrets
@@ -57,7 +58,8 @@ def register(request: Request, user: UserRegister):
         return {
             "token": access_token, 
             "refresh_token": refresh_token,
-            "user": {"id": str(user_id), "email": user.email, "salt": salt}
+            "user": {"id": str(user_id), "email": user.email, "salt": salt,
+                     **ak.key_fields({})}
         }
         
     except pg_errors.UniqueViolation:
@@ -98,7 +100,16 @@ def login(request: Request, credentials: UserLogin):
         if not pwd_context.verify(credentials.password, user['password_hash']):
             logger.warning(f"⚠️ LOGIN: Invalid credentials for {credentials.email}")
             raise HTTPException(status_code=401, detail="Invalid credentials")
-            
+
+        if user.get('key_reset_at') and not ak.client_wraps_keys(request.headers):
+            # This app would derive the key from the new password, which is no
+            # longer the key, and encrypt new saves with it.
+            logger.warning(f"⚠️ LOGIN: Refused an outdated app for user {user['id']} (password was reset)")
+            raise HTTPException(
+                status_code=426,
+                detail="This account's password was reset. Update VaultSync on this device to sign in.",
+            )
+
         access_token, refresh_token = create_tokens(user['id'])
         logger.info(f"✅ LOGIN: Success for user {user['id']}")
         return {
@@ -108,6 +119,7 @@ def login(request: Request, credentials: UserLogin):
                 "id": str(user['id']),
                 "email": user['email'],
                 "salt": _resolve_salt(user),
+                **ak.key_fields(user),
             }
         }
     except HTTPException:

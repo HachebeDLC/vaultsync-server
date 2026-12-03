@@ -70,8 +70,31 @@ updated. `CRYPTO_V2=off` keeps everyone on format 1.
 Every finalize also checks that the blob is complete and in one format, and
 refuses it (restoring the previous version) otherwise.
 
+### Forgotten passwords and the master key
+Saves are encrypted with a master key the server never sees. The server keeps
+only copies of it that the clients encrypted (wrapped) with a key derived from
+the password, and optionally with a recovery code the user wrote down.
+
+A forgotten password is reset with a code sent by e-mail
+(`POST /api/v1/auth/password/forgot`, then `/password/reset`). That gives the
+account back but not the key, so after signing in with the new password the
+app gets the key:
+- from another device that is still signed in: the new device shows a code,
+  the user types it on the other one, and the key is sent encrypted to the new
+  device (the server only relays it and never sees the code);
+- or from the recovery code, if one was set up;
+- or, if neither is possible, by emptying the account and starting over.
+
+A reset does not sign other devices out, because they are needed for the
+transfer. Older apps derive the key from the password, which is wrong after a
+reset, so the server refuses their login on accounts that were reset (HTTP
+426, "update the app"). Accounts that never reset keep working with them.
+
+E-mail needs SMTP settings (see `.env.example`); without them the forgot
+endpoint answers 503 and only the other ways remain.
+
 ### Rate limiting behind a reverse proxy
-Login, register, and recovery endpoints are rate-limited with `slowapi`, keyed on
+Login, register, and password reset endpoints are rate-limited with `slowapi`, keyed on
 the client IP (`get_remote_address`). If you run VaultSync behind a reverse proxy
 or Cloudflare, the server sees the proxy's IP for every request, so **all clients
 share one rate-limit bucket**. Configure your proxy to forward the real client IP

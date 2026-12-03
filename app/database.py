@@ -52,8 +52,6 @@ def _create_tables(cursor) -> None:
             password_hash TEXT NOT NULL,
             username TEXT,
             salt TEXT,
-            recovery_payload TEXT,
-            recovery_salt TEXT,
             created_at BIGINT
         )
     ''')
@@ -81,6 +79,31 @@ def _create_tables(cursor) -> None:
         )
     ''')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_refresh_token ON refresh_tokens (token)')
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS password_resets (
+            id SERIAL PRIMARY KEY,
+            user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+            code_hash TEXT NOT NULL,
+            expires_at BIGINT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            used BOOLEAN NOT NULL DEFAULT FALSE,
+            created_at BIGINT NOT NULL
+        )
+    ''')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_password_resets_user ON password_resets (user_id)')
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS key_transfers (
+            id TEXT PRIMARY KEY,
+            user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+            device_name TEXT,
+            requester_public_key TEXT NOT NULL,
+            responder_public_key TEXT,
+            payload TEXT,
+            created_at BIGINT NOT NULL,
+            expires_at BIGINT NOT NULL
+        )
+    ''')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_key_transfers_user ON key_transfers (user_id)')
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS romm_games (
             id SERIAL PRIMARY KEY,
@@ -117,10 +140,19 @@ def _run_migrations(cursor) -> None:
         logger.info("Migrating: Adding 'salt' to 'users'")
         cursor.execute("ALTER TABLE users ADD COLUMN salt TEXT")
 
-    if not _col_exists(cursor, "users", "recovery_payload"):
-        logger.info("Migrating: Adding recovery columns to 'users'")
-        cursor.execute("ALTER TABLE users ADD COLUMN recovery_payload TEXT")
-        cursor.execute("ALTER TABLE users ADD COLUMN recovery_salt TEXT")
+    # The security-question recovery is gone: its payload could be fetched by
+    # anyone who knew the e-mail and brute-forced offline. See
+    # services/account_keys.py for what replaced it.
+    if _col_exists(cursor, "users", "recovery_payload"):
+        logger.info("Migrating: Dropping security-question recovery columns from 'users'")
+        cursor.execute("ALTER TABLE users DROP COLUMN recovery_payload")
+        cursor.execute("ALTER TABLE users DROP COLUMN IF EXISTS recovery_salt")
+
+    if not _col_exists(cursor, "users", "wrapped_key"):
+        logger.info("Migrating: Adding key wrapping columns to 'users'")
+        cursor.execute("ALTER TABLE users ADD COLUMN wrapped_key TEXT")
+        cursor.execute("ALTER TABLE users ADD COLUMN recovery_wrapped_key TEXT")
+        cursor.execute("ALTER TABLE users ADD COLUMN key_reset_at BIGINT")
 
     if not _col_exists(cursor, "users", "romm_url"):
         logger.info("Migrating: Adding RomM columns to 'users'")
