@@ -14,7 +14,7 @@ from ..config import STORAGE_DIR, get_block_size, get_encrypted_block_size, get_
 from ..services.event_notifier import event_notifier
 from ..database import get_db
 from ..models import FileRequest, RestoreRequest, BlockCheckRequest, BlockDownloadRequest, FinalizeRequest, RomMSyncRequest, RomMPullRequest
-from ..dependencies import get_current_user
+from ..dependencies import get_current_user, invalidate_cached_user
 
 
 from ..services.reassembly_service import reassembly_service
@@ -408,7 +408,13 @@ async def finalize_upload(request: Request, body: FinalizeRequest, background_ta
                 cursor = conn.cursor(cursor_factory=RealDictCursor)
                 cursor.execute("SELECT romm_url, romm_api_key FROM users WHERE id = %s", (user_id,))
                 row = cursor.fetchone()
-                if not row or row.get('romm_api_key') != romm_api_key_header:
+                # Compare the URL too: with the key alone, pointing the app at a
+                # new RomM that shares the old key was never saved.
+                if (
+                    not row
+                    or row.get('romm_api_key') != romm_api_key_header
+                    or row.get('romm_url') != romm_url_header
+                ):
                     crud.update_user_romm_creds(conn, user_id, romm_url_header, romm_api_key_header)
                     conn.commit()
                     return True
@@ -417,6 +423,12 @@ async def finalize_upload(request: Request, body: FinalizeRequest, background_ta
         creds_changed = await asyncio.to_thread(_update_creds)
         if creds_changed:
             logger.info(f"RomM credentials updated for user {user_id}. Queueing full library sync.")
+            # get_current_user caches the user row for five minutes, and
+            # romm_sync / romm_pull read the RomM credentials from it, so for
+            # that long they kept using the old RomM, starting with the sync
+            # this same request triggers below.
+            await invalidate_cached_user(user_id)
+            current_user = {**current_user, 'romm_url': romm_url_header, 'romm_api_key': romm_api_key_header}
             
             async def _pull_library():
                 try:

@@ -15,6 +15,12 @@ oauth2_scheme = OAuth2PasswordBearer(tokenUrl="login")
 user_cache = TTLCache(maxsize=100, ttl=300)
 _user_cache_lock = asyncio.Lock()
 
+async def invalidate_cached_user(user_id) -> None:
+    """Drops a user's cached row so the next request reads it from the DB.
+    Call after changing a column that request handlers read from current_user."""
+    async with _user_cache_lock:
+        user_cache.pop(str(user_id), None)
+
 async def get_current_user(token: str = Depends(oauth2_scheme)):
     """Validates the JWT token and returns the current user from the database."""
     try:
