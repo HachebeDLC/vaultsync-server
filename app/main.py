@@ -11,7 +11,7 @@ from slowapi.errors import RateLimitExceeded
 
 from .config import CORS_ORIGINS
 from .database import init_db, get_pool
-from .routers import auth, files, recovery, events
+from .routers import auth, files, recovery, events, crypto
 from .limiter import limiter
 from .services.auto_sync_romm import auto_sync_loop
 from .services.romm_client import romm_client, close_all_romm_clients
@@ -71,6 +71,7 @@ app.add_middleware(
 app.include_router(auth.router)
 app.include_router(files.router)
 app.include_router(recovery.router)
+app.include_router(crypto.router)
 app.include_router(events.router, prefix="/api/v1")
 
 @app.get("/")

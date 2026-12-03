@@ -28,7 +28,7 @@ from ..services.romm_client import (
 from ..services.romm_url_guard import check_url, RommUrlRejected
 from ..services.title_db_service import title_db
 from ..services.auto_sync_romm import latest_romm_save_ms
-from ..utils import is_safe_path, calculate_file_hash_and_blocks
+from ..utils import is_safe_path, calculate_file_hash_and_blocks, blob_format, find_bad_block
 from ..services.version_manager import version_manager
 from .. import crud
 
@@ -78,6 +78,14 @@ def list_files(prefix: Optional[str] = None, limit: int = 200, after: Optional[s
         files, next_cursor = crud.list_user_files(conn, current_user['id'], prefix=prefix, limit=limit, after=after)
         return {"files": files, "next_cursor": next_cursor}
 
+def _format_headers(fmt: int) -> dict:
+    """`x-vaultsync-encrypted` for every client, and `x-vaultsync-format` (1 or
+    2) for those that read format 2: the block size of the stream depends on it."""
+    headers = {"x-vaultsync-encrypted": str(bool(fmt)).lower()}
+    if fmt:
+        headers["x-vaultsync-format"] = str(fmt)
+    return headers
+
 @router.post("/download")
 def download_file(body: FileRequest, current_user = Depends(get_current_user)):
     """
@@ -90,17 +98,11 @@ def download_file(body: FileRequest, current_user = Depends(get_current_user)):
     if not os.path.exists(safe_path):
         raise HTTPException(status_code=404)
         
-    is_encrypted = False
-    actual_file_size = os.path.getsize(safe_path)
-    if actual_file_size >= 7:
-        with open(safe_path, "rb") as f:
-            if f.read(7) == b"NEOSYNC":
-                is_encrypted = True
-                
+    fmt = blob_format(safe_path)
     return FileResponse(
         safe_path, 
         media_type="application/octet-stream",
-        headers={"x-vaultsync-encrypted": str(is_encrypted).lower()}
+        headers=_format_headers(fmt),
     )
 
 @router.get("/files/manifest")
@@ -131,6 +133,15 @@ async def check_blocks(body: BlockCheckRequest, current_user = Depends(get_curre
     if not metadata:
         return {"missing": list(range(len(body.blocks)))}
 
+    # Hashes of one format never describe blocks of the other, and patching
+    # blocks of one format into a blob of the other leaves it unreadable: a
+    # client switching formats has to upload every block.
+    if is_safe_path(user_id, body.path):
+        safe_path = os.path.abspath(os.path.join(STORAGE_DIR, str(user_id), body.path.lstrip("/\\")))
+        stored_fmt = await asyncio.to_thread(blob_format, safe_path)
+        if stored_fmt and stored_fmt != body.format:
+            return {"missing": list(range(len(body.blocks)))}
+
     server_blocks = metadata.get('blocks') or []
     missing = [i for i, h in enumerate(body.blocks) if i >= len(server_blocks) or server_blocks[i] != h]
     return {"missing": missing}
@@ -155,16 +166,9 @@ async def download_blocks(body: BlockDownloadRequest, current_user = Depends(get
 
     file_size = await asyncio.to_thread(_get_file_size)
     
-    # Auto-detect block size
-    is_encrypted = False
-    actual_file_size = os.path.getsize(safe_path) if os.path.exists(safe_path) else 0
-    if actual_file_size >= 7:
-        async with aiofiles.open(safe_path, "rb") as f:
-            magic = await f.read(7)
-            if magic == b"NEOSYNC":
-                is_encrypted = True
-    
-    enc_block_size = get_encrypted_block_size(file_size) if is_encrypted else get_block_size(file_size)
+    # Block size follows the blob's format
+    fmt = blob_format(safe_path)
+    enc_block_size = get_encrypted_block_size(file_size, fmt) if fmt else get_block_size(file_size)
 
     async def iter_blocks():
         if not body.indices:
@@ -206,7 +210,7 @@ async def download_blocks(body: BlockDownloadRequest, current_user = Depends(get
     return StreamingResponse(
         iter_blocks(), 
         media_type="application/octet-stream",
-        headers={"x-vaultsync-encrypted": str(is_encrypted).lower()}
+        headers=_format_headers(fmt),
     )
 
 @router.post("/upload")
@@ -336,9 +340,8 @@ async def finalize_upload(request: Request, body: FinalizeRequest, background_ta
             # --- CRITICAL FIX: TRUNCATE PHYSICAL FILE ---
             # Prevents "ghost data" if the file has shrunk. The size must be
             # exact: PKCS7 pads the last block by 1-16 bytes, not always 16.
-            with open(safe_path, "rb") as f:
-                is_encrypted = f.read(7) == b"NEOSYNC"
-            expected_enc_size = get_encrypted_file_size(size) if is_encrypted else size
+            fmt = blob_format(safe_path)
+            expected_enc_size = get_encrypted_file_size(size, fmt) if fmt else size
 
             real_fs_size = os.path.getsize(safe_path)
             if real_fs_size > expected_enc_size:
@@ -346,6 +349,26 @@ async def finalize_upload(request: Request, body: FinalizeRequest, background_ta
                 with open(safe_path, "a") as f:
                     f.truncate(expected_enc_size)
             # --------------------------------------------
+
+            # --- Refuse a blob that mixes formats or misses blocks ---
+            problem = await asyncio.to_thread(find_bad_block, safe_path, size, fmt)
+            if problem:
+                logger.error(f"❌ FINALIZE: Refusing {body.path}: {problem}")
+
+                def _undo():
+                    versions = version_manager.list_versions(user_id, body.path) if existing_meta else []
+                    if versions:
+                        version_manager.restore_version(user_id, body.path, versions[0]['version_id'])
+                        return versions[0]['version_id']
+                    if not existing_meta and os.path.exists(safe_path):
+                        os.remove(safe_path)
+                    return None
+                restored = await asyncio.to_thread(_undo)
+                if restored:
+                    logger.warning(f"⚠️ FINALIZE: Restored {body.path} from snapshot {restored}")
+                version_manager.complete_upload(user_id, body.path)
+                raise HTTPException(status_code=409, detail=f"Upload rejected: {problem}")
+            # ---------------------------------------------------------
 
             # Always recalculate block hashes from the file on disk; reusing the previous
             # manifest would corrupt delta-sync if uploaded over a metadata cache miss.

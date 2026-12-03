@@ -20,6 +20,9 @@ class RestoreRequest(BaseModel):
 class BlockCheckRequest(BaseModel):
     path: str
     blocks: List[str]
+    # Block format the hashes were computed in (1 = NEOSYNC/CBC, 2 = NEOSYN2/GCM).
+    # Clients from before format 2 don't send it.
+    format: int = 1
 
 class BlockDownloadRequest(BaseModel):
     path: str

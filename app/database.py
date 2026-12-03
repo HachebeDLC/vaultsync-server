@@ -140,6 +140,15 @@ def _run_migrations(cursor) -> None:
         logger.info("Migrating: Adding romm_pushed_at column to 'files'")
         cursor.execute("ALTER TABLE files ADD COLUMN romm_pushed_at BIGINT")
 
+    if not _col_exists(cursor, "users", "legacy_client_seen_at"):
+        # Every existing user may have devices that cannot read block format 2
+        # yet, so the grace period starts now (see services/crypto_format.py).
+        logger.info("Migrating: Adding legacy_client_seen_at column to 'users'")
+        cursor.execute("ALTER TABLE users ADD COLUMN legacy_client_seen_at BIGINT")
+        cursor.execute(
+            "UPDATE users SET legacy_client_seen_at = (EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT"
+        )
+
     # Migrate files.blocks TEXT → JSONB
     cursor.execute(
         "SELECT data_type FROM information_schema.columns WHERE table_name='files' AND column_name='blocks'"

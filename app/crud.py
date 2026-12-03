@@ -22,6 +22,14 @@ def create_user(conn, email: str, password_hash: str, username: str, salt: str):
     )
     return cursor.fetchone()[0]
 
+def set_legacy_client_seen(conn, user_id: int, when_ms: int):
+    """A client without block-format-2 support synced at `when_ms`."""
+    cursor = conn.cursor()
+    cursor.execute(
+        "UPDATE users SET legacy_client_seen_at = GREATEST(COALESCE(legacy_client_seen_at, 0), %s) WHERE id = %s",
+        (when_ms, user_id),
+    )
+
 def update_user_recovery(conn, user_id: int, recovery_payload: str, recovery_salt: str):
     cursor = conn.cursor()
     cursor.execute(
