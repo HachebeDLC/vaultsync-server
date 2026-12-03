@@ -7,7 +7,7 @@ RAM-safe, bit-perfect backend for the VaultSync synchronization platform.
 - **Zero-Copy Patching:** Uses `f.seek()` for direct binary block updates, keeping memory usage near-constant.
 - **PostgreSQL Meta-Sync:** Reliable file tracking and block manifest management.
 - **Streaming Restoration:** Native `FileResponse` support for high-speed save downloads.
-- **Cloudflare Compatible:** Standardized on Port 8080 for seamless proxying.
+- **Cloudflare Compatible:** Plain HTTP on one port, ready to sit behind a reverse proxy or Cloudflare Tunnel.
 
 ## Setup
 VaultSync is designed to run in Docker for maximum reliability.
@@ -17,6 +17,11 @@ cp .env.example .env   # fill in VAULTSYNC_SECRET, DB_PASS, POSTGRES_PASSWORD
 mkdir -p assets && cp -n app/assets/master_title_db.json assets/   # host copy the weekly job updates
 docker compose up --build -d
 ```
+
+The server listens on port 8000 inside the container, and `docker-compose.yaml`
+publishes it on host port **5436** (`http://<host>:5436`). That is the address
+to enter in the app, or to point a reverse proxy at. Change the `5436:8000`
+mapping to use another host port.
 
 `assets/master_title_db.json` is bind-mounted over the copy in the image so the
 weekly Ofelia job (`app/update_master_db.py`) can refresh it. It must exist
