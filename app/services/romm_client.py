@@ -1,7 +1,9 @@
 import os
+import re
 import socket
 import tempfile
 import httpx
+from urllib.parse import quote
 
 from .romm_url_guard import guard_request
 import logging
@@ -356,11 +358,16 @@ class RomMClient:
             if device_id and self.supports_device_api():
                 dl_params["device_id"] = device_id
 
-            fd, tmp_path = tempfile.mkstemp(prefix="romm_pull_", suffix=f"_{file_name}")
+            # file_name comes from RomM. Joined raw into the temp file's name,
+            # a "/" in it pointed mkstemp at a directory that does not exist
+            # (or outside the temp dir with ".."), and in the URL it changed
+            # the path. Use a safe basename locally and quote it in the URL.
+            safe_suffix = re.sub(r"[^\w.-]", "_", os.path.basename(file_name.replace("\\", "/")))[:100]
+            fd, tmp_path = tempfile.mkstemp(prefix="romm_pull_", suffix=f"_{safe_suffix}")
             try:
                 downloaded = 0
                 for url in (
-                    f"{self.base_url}/api/saves/{save_id}/content/{file_name}",
+                    f"{self.base_url}/api/saves/{save_id}/content/{quote(file_name, safe='')}",
                     f"{self.base_url}/api/saves/{save_id}/content",
                 ):
                     async with client.stream(
